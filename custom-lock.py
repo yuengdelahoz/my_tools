@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Fullscreen multi-monitor lock screen that authenticates via unix_chkpwd."""
 
+import fcntl
 import getpass
+import os
 import subprocess
 import sys
 
@@ -31,7 +33,6 @@ class LockScreen:
         self.primary_window: Gtk.Window | None = None
         self.entry: Gtk.Entry | None = None
         self.status: Gtk.Label | None = None
-        self.grab_attempts = 0
         self.corner_clicks = 0
 
         css = Gtk.CssProvider()
@@ -108,12 +109,6 @@ class LockScreen:
 
     def _on_map(self, *_args) -> bool:
         GLib.timeout_add(100, self._try_grab)
-        GLib.timeout_add(600, self._turn_off_screens)
-        return False
-
-    def _turn_off_screens(self) -> bool:
-        subprocess.run(["xset", "+dpms"], check=False)
-        subprocess.run(["xset", "dpms", "force", "off"], check=False)
         return False
 
     def _on_button_press(self, win: Gtk.Window, event: Gdk.EventButton) -> bool:
@@ -127,6 +122,11 @@ class LockScreen:
                 Gtk.main_quit()
         else:
             self.corner_clicks = 0
+        return False
+
+    def _turn_off_screens(self) -> bool:
+        subprocess.run(["xset", "+dpms"], check=False)
+        subprocess.run(["xset", "dpms", "force", "off"], check=False)
         return False
 
     def _try_grab(self) -> bool:
@@ -145,9 +145,9 @@ class LockScreen:
             self.primary_window.present()
             if self.entry:
                 self.entry.grab_focus()
+            GLib.timeout_add(500, self._turn_off_screens)
             return False
-        self.grab_attempts += 1
-        return self.grab_attempts < 30
+        return True
 
     def _on_submit(self, entry: Gtk.Entry) -> None:
         password = entry.get_text()
@@ -162,9 +162,18 @@ class LockScreen:
 
 
 def main() -> int:
-    LockScreen()
-    Gtk.main()
-    return 0
+    lock_path = f"/run/user/{os.getuid()}/custom-lock.lock"
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+        LockScreen()
+        Gtk.main()
+        return 0
+    finally:
+        os.close(fd)
 
 
 if __name__ == "__main__":
