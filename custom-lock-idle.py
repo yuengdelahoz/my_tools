@@ -75,6 +75,40 @@ def main() -> int:
                 time.sleep(max(1.0, min(30.0, (IDLE_THRESHOLD_MS - idle_ms) / 1000.0)))
                 continue
 
+            try:
+                inhibit_check = subprocess.run(
+                    [
+                        "gdbus",
+                        "call",
+                        "--session",
+                        "--dest",
+                        "org.gnome.SessionManager",
+                        "--object-path",
+                        "/org/gnome/SessionManager",
+                        "--method",
+                        "org.gnome.SessionManager.IsInhibited",
+                        "8",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=2,
+                    check=False,
+                )
+                if (
+                    inhibit_check.returncode == 0
+                    and inhibit_check.stdout.strip() == "(true,)"
+                ):
+                    time.sleep(30)
+                    continue
+            except (subprocess.SubprocessError, OSError):
+                pass
+
+            if not xss.XScreenSaverQueryInfo(display, root, info):
+                print("Error: XScreenSaverQueryInfo() failed", file=sys.stderr)
+                return 1
+            if info.contents.idle < IDLE_THRESHOLD_MS:
+                continue
+
             lock_path = f"/run/user/{os.getuid()}/custom-lock.lock"
             fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
             try:
