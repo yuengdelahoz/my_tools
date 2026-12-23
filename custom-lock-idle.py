@@ -3,6 +3,7 @@
 
 import ctypes
 import fcntl
+import glob
 import os
 import signal
 import subprocess
@@ -12,6 +13,7 @@ import time
 IDLE_THRESHOLD_MS = 300_000
 GRACE_SECONDS = 20.0
 GRACE_STEP_SECONDS = 0.1
+INHIBIT_CHECK_SECONDS = 2.0
 READY_TIMEOUT_SECONDS = 5.0
 LOCK_CMD = [
     "/usr/bin/systemd-inhibit",
@@ -73,6 +75,42 @@ class XRRCrtcGamma(ctypes.Structure):
     ]
 
 
+def is_camera_active() -> bool:
+    devices = glob.glob("/dev/video*")
+    if not devices:
+        return False
+    try:
+        result = subprocess.run(
+            ["fuser", "-s", *devices],
+            capture_output=True,
+            timeout=2,
+            check=False,
+        )
+        return result.returncode == 0
+    except (subprocess.SubprocessError, OSError):
+        return False
+
+
+def is_microphone_active() -> bool:
+    try:
+        result = subprocess.run(
+            ["pactl", "list", "sources", "short"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if result.returncode != 0:
+            return False
+        for line in result.stdout.splitlines():
+            cols = line.split("\t")
+            if len(cols) >= 5 and not cols[1].endswith(".monitor") and cols[4] == "RUNNING":
+                return True
+        return False
+    except (subprocess.SubprocessError, OSError):
+        return False
+
+
 def is_inhibited() -> bool:
     try:
         inhibit_check = subprocess.run(
@@ -93,12 +131,14 @@ def is_inhibited() -> bool:
             timeout=2,
             check=False,
         )
-        return (
+        if (
             inhibit_check.returncode == 0
             and inhibit_check.stdout.strip() == "(true,)"
-        )
+        ):
+            return True
     except (subprocess.SubprocessError, OSError):
-        return False
+        pass
+    return is_microphone_active() or is_camera_active()
 
 
 def wait_if_locked(lock_path: str, on_locked=None) -> bool:
@@ -311,6 +351,7 @@ def main() -> int:
             saved_gammas = capture_crtc_gammas(xrr, display, root)
             prev_idle_ms = idle_ms
             grace_start = time.monotonic()
+            next_inhibit_check = grace_start + INHIBIT_CHECK_SECONDS
             cancelled = False
 
             while True:
@@ -323,6 +364,13 @@ def main() -> int:
                     cancelled = True
                     break
                 prev_idle_ms = cur_idle_ms
+
+                if time.monotonic() >= next_inhibit_check:
+                    if is_inhibited():
+                        restore_gamma()
+                        cancelled = True
+                        break
+                    next_inhibit_check = time.monotonic() + INHIBIT_CHECK_SECONDS
 
                 elapsed = time.monotonic() - grace_start
                 scale = max(0.0, 1.0 - elapsed / GRACE_SECONDS)
