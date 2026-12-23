@@ -8,6 +8,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 IDLE_THRESHOLD_MS = 300_000
@@ -200,30 +201,63 @@ def apply_crtc_gammas(
     display,
     saved_gammas: dict[int, tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]],
     scale: float,
+    gamma_buffers: dict[int, tuple] | None = None,
 ) -> None:
     if not saved_gammas:
         return
     scale = max(0.0, min(1.0, scale))
     for crtc, (red, green, blue) in saved_gammas.items():
         size = len(red)
-        gamma = xrr.XRRAllocGamma(size)
-        if not gamma:
-            continue
+        cached = gamma_buffers.get(size) if gamma_buffers is not None else None
+        if cached is not None:
+            gamma, out_red, out_green, out_blue = cached
+        else:
+            gamma = xrr.XRRAllocGamma(size)
+            if not gamma:
+                continue
+            out_red = gamma.contents.red
+            out_green = gamma.contents.green
+            out_blue = gamma.contents.blue
+            if gamma_buffers is not None:
+                gamma_buffers[size] = (gamma, out_red, out_green, out_blue)
         try:
             if scale == 1.0:
                 for j in range(size):
-                    gamma.contents.red[j] = red[j]
-                    gamma.contents.green[j] = green[j]
-                    gamma.contents.blue[j] = blue[j]
+                    out_red[j] = red[j]
+                    out_green[j] = green[j]
+                    out_blue[j] = blue[j]
+            elif scale == 0.0:
+                for j in range(size):
+                    out_red[j] = 0
+                    out_green[j] = 0
+                    out_blue[j] = 0
             else:
                 for j in range(size):
-                    gamma.contents.red[j] = int(round(red[j] * scale))
-                    gamma.contents.green[j] = int(round(green[j] * scale))
-                    gamma.contents.blue[j] = int(round(blue[j] * scale))
+                    out_red[j] = int(round(red[j] * scale))
+                    out_green[j] = int(round(green[j] * scale))
+                    out_blue[j] = int(round(blue[j] * scale))
             xrr.XRRSetCrtcGamma(display, crtc, gamma)
         finally:
-            xrr.XRRFreeGamma(gamma)
-    x11.XSync(display, 0)
+            if gamma_buffers is None:
+                xrr.XRRFreeGamma(gamma)
+    x11.XSync(display, 1)
+
+
+def _terminate_process_group(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
 
 
 def _unlink_quiet(path: str | None) -> None:
@@ -314,13 +348,21 @@ def main() -> int:
     saved_gammas: (
         dict[int, tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]] | None
     ) = None
+    gamma_buffers: dict[int, tuple] = {}
     ready_path: str | None = None
 
     def restore_gamma() -> None:
         nonlocal saved_gammas
-        if saved_gammas is not None:
-            apply_crtc_gammas(x11, xrr, display, saved_gammas, 1.0)
-            saved_gammas = None
+        try:
+            if saved_gammas is not None:
+                apply_crtc_gammas(
+                    x11, xrr, display, saved_gammas, 1.0, gamma_buffers
+                )
+                saved_gammas = None
+        finally:
+            for gamma, *_ in gamma_buffers.values():
+                xrr.XRRFreeGamma(gamma)
+            gamma_buffers.clear()
 
     try:
         info = xss.XScreenSaverAllocInfo()
@@ -351,8 +393,23 @@ def main() -> int:
             saved_gammas = capture_crtc_gammas(xrr, display, root)
             prev_idle_ms = idle_ms
             grace_start = time.monotonic()
+            total_steps = round(GRACE_SECONDS / GRACE_STEP_SECONDS)
+            last_step: int | None = None
             next_inhibit_check = grace_start + INHIBIT_CHECK_SECONDS
+            inhibit_thread: threading.Thread | None = None
+            inhibit_state: dict[str, bool | float | None] = {
+                "result": None,
+                "done_at": None,
+            }
+            last_inhibit_result: bool | None = None
+            last_inhibit_time: float | None = None
             cancelled = False
+
+            def _run_inhibit_check() -> None:
+                try:
+                    inhibit_state["result"] = is_inhibited()
+                finally:
+                    inhibit_state["done_at"] = time.monotonic()
 
             while True:
                 if not xss.XScreenSaverQueryInfo(display, root, info):
@@ -365,16 +422,36 @@ def main() -> int:
                     break
                 prev_idle_ms = cur_idle_ms
 
-                if time.monotonic() >= next_inhibit_check:
-                    if is_inhibited():
+                if inhibit_thread is not None and not inhibit_thread.is_alive():
+                    inhibit_thread.join()
+                    inhibit_thread = None
+                    last_inhibit_result = bool(inhibit_state["result"])
+                    last_inhibit_time = float(inhibit_state["done_at"])
+                    next_inhibit_check = last_inhibit_time + INHIBIT_CHECK_SECONDS
+                    if last_inhibit_result:
                         restore_gamma()
                         cancelled = True
                         break
-                    next_inhibit_check = time.monotonic() + INHIBIT_CHECK_SECONDS
 
-                elapsed = time.monotonic() - grace_start
-                scale = max(0.0, 1.0 - elapsed / GRACE_SECONDS)
-                apply_crtc_gammas(x11, xrr, display, saved_gammas, scale)
+                now = time.monotonic()
+                if inhibit_thread is None and now >= next_inhibit_check:
+                    inhibit_thread = threading.Thread(
+                        target=_run_inhibit_check, daemon=True
+                    )
+                    inhibit_thread.start()
+
+                elapsed = now - grace_start
+                if elapsed >= GRACE_SECONDS:
+                    step = total_steps
+                    scale = 0.0
+                else:
+                    step = min(total_steps, int(elapsed / GRACE_STEP_SECONDS))
+                    scale = max(0.0, 1.0 - (step * GRACE_STEP_SECONDS) / GRACE_SECONDS)
+                if step != last_step:
+                    apply_crtc_gammas(
+                        x11, xrr, display, saved_gammas, scale, gamma_buffers
+                    )
+                    last_step = step
                 if elapsed >= GRACE_SECONDS:
                     break
                 time.sleep(min(GRACE_STEP_SECONDS, GRACE_SECONDS - elapsed))
@@ -382,7 +459,34 @@ def main() -> int:
             if cancelled:
                 continue
 
-            if is_inhibited():
+            if inhibit_thread is None and (
+                last_inhibit_time is None
+                or (time.monotonic() - last_inhibit_time) >= INHIBIT_CHECK_SECONDS
+            ):
+                inhibit_thread = threading.Thread(
+                    target=_run_inhibit_check, daemon=True
+                )
+                inhibit_thread.start()
+
+            while inhibit_thread is not None:
+                inhibit_thread.join(0.05)
+                if not xss.XScreenSaverQueryInfo(display, root, info):
+                    print("Error: XScreenSaverQueryInfo() failed", file=sys.stderr)
+                    return 1
+                cur_idle_ms = info.contents.idle
+                if cur_idle_ms < IDLE_THRESHOLD_MS or cur_idle_ms < prev_idle_ms:
+                    restore_gamma()
+                    cancelled = True
+                    break
+                prev_idle_ms = cur_idle_ms
+                if not inhibit_thread.is_alive():
+                    last_inhibit_result = bool(inhibit_state["result"])
+                    inhibit_thread = None
+
+            if cancelled:
+                continue
+
+            if last_inhibit_result:
                 restore_gamma()
                 time.sleep(30)
                 continue
@@ -409,29 +513,24 @@ def main() -> int:
                 ready_path = None
                 continue
 
-            deadline = time.monotonic() + READY_TIMEOUT_SECONDS
-            while proc.poll() is None and not os.path.exists(ready_path):
-                if time.monotonic() >= deadline:
-                    break
-                time.sleep(0.05)
+            try:
+                deadline = time.monotonic() + READY_TIMEOUT_SECONDS
+                while proc.poll() is None and not os.path.exists(ready_path):
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.05)
 
-            if not os.path.exists(ready_path) and proc.poll() is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                try:
-                    proc.wait(timeout=2.0)
-                except subprocess.TimeoutExpired:
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    proc.wait()
+                if not os.path.exists(ready_path) and proc.poll() is None:
+                    _terminate_process_group(proc)
+            except BaseException:
+                if not os.path.exists(ready_path):
+                    _terminate_process_group(proc)
+                raise
+            finally:
+                _unlink_quiet(ready_path)
+                ready_path = None
+                restore_gamma()
 
-            _unlink_quiet(ready_path)
-            ready_path = None
-            restore_gamma()
             if proc.poll() is None:
                 proc.wait()
             time.sleep(5)
