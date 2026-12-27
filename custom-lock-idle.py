@@ -360,9 +360,9 @@ def main() -> int:
                 )
                 saved_gammas = None
         finally:
-            for gamma, *_ in gamma_buffers.values():
+            while gamma_buffers:
+                _, (gamma, *_) = gamma_buffers.popitem()
                 xrr.XRRFreeGamma(gamma)
-            gamma_buffers.clear()
 
     try:
         info = xss.XScreenSaverAllocInfo()
@@ -402,7 +402,6 @@ def main() -> int:
                 "done_at": None,
             }
             last_inhibit_result: bool | None = None
-            last_inhibit_time: float | None = None
             cancelled = False
 
             def _run_inhibit_check() -> None:
@@ -426,8 +425,9 @@ def main() -> int:
                     inhibit_thread.join()
                     inhibit_thread = None
                     last_inhibit_result = bool(inhibit_state["result"])
-                    last_inhibit_time = float(inhibit_state["done_at"])
-                    next_inhibit_check = last_inhibit_time + INHIBIT_CHECK_SECONDS
+                    next_inhibit_check = (
+                        float(inhibit_state["done_at"]) + INHIBIT_CHECK_SECONDS
+                    )
                     if last_inhibit_result:
                         restore_gamma()
                         cancelled = True
@@ -459,10 +459,8 @@ def main() -> int:
             if cancelled:
                 continue
 
-            if inhibit_thread is None and (
-                last_inhibit_time is None
-                or (time.monotonic() - last_inhibit_time) >= INHIBIT_CHECK_SECONDS
-            ):
+            final_check_started = inhibit_thread is None
+            if final_check_started:
                 inhibit_thread = threading.Thread(
                     target=_run_inhibit_check, daemon=True
                 )
@@ -480,8 +478,16 @@ def main() -> int:
                     break
                 prev_idle_ms = cur_idle_ms
                 if not inhibit_thread.is_alive():
+                    inhibit_thread.join()
                     last_inhibit_result = bool(inhibit_state["result"])
-                    inhibit_thread = None
+                    if last_inhibit_result or final_check_started:
+                        inhibit_thread = None
+                    else:
+                        final_check_started = True
+                        inhibit_thread = threading.Thread(
+                            target=_run_inhibit_check, daemon=True
+                        )
+                        inhibit_thread.start()
 
             if cancelled:
                 continue
